@@ -1,0 +1,419 @@
+// USB-C PD pocket supply firmware (XIAO ESP32-C3)
+//
+// D1 button : cycle output voltage 5 -> 9 -> 15 -> 20 -> 5 V
+// D2 button : cycle current limit 0.6 -> 1.0 -> 1.5 -> 2.0 -> 2.5 -> 3.0 -> 0.6 A
+// D3 button : short press = output ON / OFF, hold 2 s = hard reset of the STUSB4500
+//
+// Libraries (Library Manager): Adafruit SSD1306, Adafruit GFX Library, Adafruit BusIO
+// Board: XIAO_ESP32C3
+//
+// ASSUMPTIONS (check these against your board):
+// * Buttons connect the pin to GND when pressed (internal pull-up used).
+// * SHDN! (D10) HIGH = eFuse on, LOW = off (100k pull-down keeps it off at boot).
+// * TPS16530 current limit I = 18 / R_ILIM(kOhm), R_ILIM = R10 + Rw + code195.3 ohm.
+// Pot is +-20 %, so calibrate with a load and the INA226 reading (see ILIM_TRIM).
+// * INA226 shunt R1 = 15 mOhm.
+// * Voltage changes use the STUSB4500 RAM registers + soft reset (no NVM write),
+// using the same method as the tested STUSB code (PDO1 = target, PDO count = 1).
+
+#include <Arduino.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+
+// ---------------- pins ----------------
+#define PIN_SDA 6 // D4
+#define PIN_SCL 7 // D5
+const int BTN_V = 1; // voltage
+const int BTN_I = 2; // current
+const int BTN_OUT = 3; // output on/off
+const int PIN_ALERT = 7; // STUSB4500 ALERT (open drain, active low)
+const int PIN_PGOOD = 8; // eFuse PGOOD (pull-up, high = good)
+const int PIN_FLT = 9; // eFuse FLT! (pull-up, low = fault)
+const int PIN_SHDN = 10; // eFuse SHDN! (high = on)
+
+// ---------------- I2C addresses ----------------
+const uint8_t ADDR_STUSB = 0x28;
+const uint8_t ADDR_MCP = 0x2E; // A0 = GND
+const uint8_t ADDR_INA = 0x40;
+const uint8_t ADDR_OLED = 0x3C;
+
+// ---------------- settings tables ----------------
+const uint16_t PDO_CURRENT_MA = 3000; // current asked from the charger
+const uint16_t VOLTS_MV[] = {5000, 9000, 15000, 20000};
+const int N_VOLTS = 4;
+const float AMPS[] = {0.6, 1.0, 1.5, 2.0, 2.5, 3.0};
+const int N_AMPS = 6;
+
+// ---------------- current-limit math ----------------
+const float R10_OHM = 5760.0; // fixed resistor in series with the pot
+const float RW_OHM = 75.0; // wiper resistance (typ)
+const float STEP_OHM = 50000.0 / 256.0; // ~195.3 ohm per tap
+const float ILIM_K = 18.0; // I(A) = ILIM_K / R(kOhm)
+const float ILIM_TRIM = 1.0; // multiply to correct measured error (e.g. 0.95)
+
+// ---------------- INA226 ----------------
+const float R_SHUNT = 0.015;
+const float CURRENT_LSB = 0.0001; // 100 uA
+const uint16_t INA_CAL = (uint16_t)(0.00512 / (CURRENT_LSB * R_SHUNT)); // 3413
+Adafruit_SSD1306 display(128, 64, &Wire, -1);
+
+// ---------------- button type ----------------
+struct Btn {
+    int pin;
+    bool last;
+    uint32_t t;
+};
+Btn btns[3];
+
+// ---------------- state ----------------
+int vIdx = 0; // start at 5 V
+int iIdx = 0; // start at 0.6 A
+bool outOn = false;
+float meas_v = 0, meas_i = 0, meas_p = 0;
+bool oledOk = false;
+bool statusMsgActive = false;
+uint32_t statusUntil = 0;
+const char* statusMsg = "";
+
+// ================= low-level I2C =================
+bool wr8(uint8_t addr, uint8_t reg, uint8_t val) {
+    Wire.beginTransmission(addr);
+    Wire.write(reg);
+    Wire.write(val);
+    return Wire.endTransmission() == 0;
+}
+
+bool rd16(uint8_t addr, uint8_t reg, uint16_t &val) {
+    Wire.beginTransmission(addr);
+    Wire.write(reg);
+    // FIX: Removed 'false' to prevent ESP32-C3 Error -1 crash
+    if (Wire.endTransmission() != 0) return false; 
+    
+    if (Wire.requestFrom(addr, (uint8_t)2) != 2) return false;
+    val = ((uint16_t)Wire.read() << 8) | Wire.read();
+    return true;
+}
+
+bool wr16(uint8_t addr, uint8_t reg, uint16_t val) {
+    Wire.beginTransmission(addr);
+    Wire.write(reg);
+    Wire.write(val >> 8);
+    Wire.write(val & 0xFF);
+    return Wire.endTransmission() == 0;
+}
+
+// ================= MCP4561 =================
+uint16_t ilimCode(float amps) {
+    float r = (ILIM_K * 1000.0 / (amps / ILIM_TRIM)) - R10_OHM - RW_OHM;
+    int code = (int)roundf(r / STEP_OHM);
+    if (code < 0) code = 0;
+    if (code > 256) code = 256;
+    return (uint16_t)code;
+}
+
+bool mcpSetWiper(uint16_t code) {
+    Wire.beginTransmission(ADDR_MCP);
+    Wire.write((uint8_t)((code >> 8) & 0x03)); // cmd=write wiper0, D9:D8
+    Wire.write((uint8_t)(code & 0xFF));
+    return Wire.endTransmission() == 0;
+}
+
+int mcpReadWiper() {
+    Wire.beginTransmission(ADDR_MCP);
+    Wire.write(0x0C); // read wiper0
+    // FIX: Removed 'false' to prevent ESP32-C3 Error -1 crash
+    if (Wire.endTransmission() != 0) return -1;
+    
+    if (Wire.requestFrom(ADDR_MCP, (uint8_t)2) != 2) return -1;
+    uint16_t w = ((uint16_t)Wire.read() << 8) | Wire.read();
+    return w & 0x1FF;
+}
+
+void applyCurrentLimit() {
+    uint16_t code = ilimCode(AMPS[iIdx]);
+    bool ok = mcpSetWiper(code);
+    int rb = mcpReadWiper();
+    Serial.printf("Current limit %.1f A -> wiper code %u (readback %d) %s\n", AMPS[iIdx], code, rb, ok ? "" : "WRITE FAILED");
+}
+
+// ================= STUSB4500 =================
+uint32_t makePdo(uint16_t mv, uint16_t ma) {
+    return ((uint32_t)(mv / 50) << 10) | (ma / 10); // fixed supply sink PDO
+}
+
+bool stusbWritePdo(uint8_t reg, uint32_t pdo) {
+    Wire.beginTransmission(ADDR_STUSB);
+    Wire.write(reg);
+    for (int i = 0; i < 4; i++) Wire.write((uint8_t)(pdo >> (8 * i)));
+    return Wire.endTransmission() == 0;
+}
+
+uint8_t stusbWrite8Code(uint8_t reg, uint8_t val) {
+    Wire.beginTransmission(ADDR_STUSB);
+    Wire.write(reg);
+    Wire.write(val);
+    return Wire.endTransmission();
+}
+
+uint8_t probeAddr(uint8_t a) {
+    Wire.beginTransmission(a);
+    return Wire.endTransmission();
+}
+
+bool stusbSetVoltage(uint16_t mv) {
+    // diagnostics: who answers on the bus right now? (0 = ACK)
+    Serial.printf("probe: STUSB=%u OLED=%u INA=%u MCP=%u\n", probeAddr(ADDR_STUSB), probeAddr(ADDR_OLED), probeAddr(ADDR_INA), probeAddr(ADDR_MCP));
+    uint32_t pdo = makePdo(mv, PDO_CURRENT_MA);
+    Wire.beginTransmission(ADDR_STUSB);
+    Wire.write((uint8_t)0x85); // PDO1 = target
+    for (int i = 0; i < 4; i++) Wire.write((uint8_t)(pdo >> (8 * i)));
+    uint8_t e1 = Wire.endTransmission();
+    uint8_t e2 = stusbWrite8Code(0x70, 1); // DPM_PDO_NUMB = 1
+    uint8_t e3 = stusbWrite8Code(0x51, 0x0D); // TX header: soft reset
+    uint8_t e4 = stusbWrite8Code(0x1A, 0x26); // PD_COMMAND_CTRL: send
+    
+    Serial.printf("STUSB writes: PDO1=%u PDO_NUM=%u HDR=%u CMD=%u\n", e1, e2, e3, e4);
+    return e1 == 0 && e2 == 0 && e3 == 0 && e4 == 0;
+}
+
+// ================= INA226 =================
+void inaInit() {
+    wr16(ADDR_INA, 0x00, 0x4527); // avg 16, 1.1 ms conversions, continuous
+    wr16(ADDR_INA, 0x05, INA_CAL);
+}
+
+void inaRead() {
+    uint16_t raw;
+    if (rd16(ADDR_INA, 0x02, raw)) meas_v = raw * 0.00125f;
+    if (rd16(ADDR_INA, 0x04, raw)) meas_i = (int16_t)raw * (float)CURRENT_LSB;
+    meas_p = meas_v * meas_i;
+}
+
+// ================= output control =================
+void setOutput(bool on) {
+    outOn = on;
+    digitalWrite(PIN_SHDN, on ? HIGH : LOW);
+    Serial.printf("Output %s\n", on ? "ON" : "OFF");
+    if (on) {
+        delay(300);
+        inaRead();
+        Serial.printf(" after 300 ms: PGOOD=%d FLT=%d V=%.2f I=%.3f\n", digitalRead(PIN_PGOOD), digitalRead(PIN_FLT), meas_v, meas_i);
+    }
+}
+
+void showStatus(const char* msg, uint32_t ms) {
+    statusMsg = msg;
+    statusMsgActive = true;
+    statusUntil = millis() + ms;
+}
+
+// ================= display =================
+void draw() {
+    if (!oledOk) return;
+    char buf[32];
+    display.clearDisplay();
+    display.setTextColor(SSD1306_WHITE);
+    
+    // ---- yellow band (rows 0-15): settings, output state, status ----
+    display.setTextSize(1);
+    display.setCursor(0, 0);
+    snprintf(buf, sizeof(buf), "SET %dV %.1fA", (int)(VOLTS_MV[vIdx] / 1000), AMPS[iIdx]);
+    display.print(buf);
+    display.setCursor(104, 0);
+    display.print(outOn ? "ON" : "OFF");
+    display.setCursor(0, 8);
+    
+    if (statusMsgActive && millis() < statusUntil) {
+        display.print(statusMsg);
+    } else {
+        statusMsgActive = false;
+        snprintf(buf, sizeof(buf), "PG:%s FLT:%s", digitalRead(PIN_PGOOD) ? "ok" : "--", digitalRead(PIN_FLT) ? "ok" : "!!");
+        display.print(buf);
+    }
+    
+    // ---- blue area (rows 16-63): volts, amps, power ----
+    display.setTextSize(2);
+    display.setCursor(0, 16);
+    snprintf(buf, sizeof(buf), "%6.2f V", meas_v);
+    display.print(buf);
+    display.setCursor(0, 32);
+    snprintf(buf, sizeof(buf), "%6.3f A", meas_i);
+    display.print(buf);
+    display.setCursor(0, 48);
+    snprintf(buf, sizeof(buf), "%6.2f W", meas_p);
+    display.print(buf);
+    display.display();
+}
+
+// ================= actions =================
+void changeVoltage() {
+    vIdx = (vIdx + 1) % N_VOLTS;
+    setOutput(false); // never renegotiate with load connected
+    showStatus("Negotiating...", 3000);
+    draw();
+    bool ok = stusbSetVoltage(VOLTS_MV[vIdx]);
+    Serial.printf("Voltage -> %u mV %s\n", VOLTS_MV[vIdx], ok ? "" : "I2C WRITE FAILED");
+    delay(2500); // let the PD contract settle
+    inaRead();
+    showStatus(ok ? "Press D3 for output" : "STUSB I2C error", 4000);
+}
+
+void changeCurrent() {
+    iIdx = (iIdx + 1) % N_AMPS;
+    applyCurrentLimit();
+}
+
+void toggleOutput() {
+    if (!outOn) applyCurrentLimit(); // make sure limit is set before turning on
+    setOutput(!outOn);
+}
+
+// Hold D3 for 2 s: pulse STUSB4500 RESET, wait for it to answer, ask for the selected voltage again.
+void stusbHardReset() {
+    setOutput(false);
+    showStatus("Resetting STUSB...", 5000);
+    draw();
+    digitalWrite(6, HIGH); // RESET is active high
+    delay(100);
+    digitalWrite(6, LOW);
+    
+    uint32_t t0 = millis();
+    while (probeAddr(ADDR_STUSB) != 0 && millis() - t0 < 4000) delay(100);
+    
+    Serial.printf("STUSB reset: answers after %lu ms\n", (unsigned long)(millis() - t0));
+    stusbSetVoltage(VOLTS_MV[vIdx]); // re-request the selected voltage
+    delay(2500);
+    inaRead();
+    showStatus("STUSB reset done", 3000);
+}
+
+// D3: short press = toggle output, hold 2 s = reset STUSB4500
+void outputButton() {
+    static bool down = false, longDone = false;
+    static uint32_t t0 = 0;
+    bool now = (digitalRead(BTN_OUT) == LOW); // pressed = LOW
+    
+    if (now && !down) {
+        down = true;
+        longDone = false;
+        t0 = millis();
+    } else if (now && down && !longDone && millis() - t0 > 2000) {
+        longDone = true;
+        stusbHardReset();
+    } else if (!now && down) {
+        down = false;
+        if (!longDone && millis() - t0 > 40) toggleOutput();
+    }
+}
+
+// ================= buttons =================
+bool pressed(Btn &b) {
+    bool now = digitalRead(b.pin);
+    bool fell = false;
+    if (now != b.last && millis() - b.t > 40) {
+        b.t = millis();
+        if (!now) fell = true; // active low
+        b.last = now;
+    }
+    return fell;
+}
+
+// ================= boot screen =================
+void bootFrame(uint32_t n, const char* msg) {
+    if (!oledOk) return;
+    display.clearDisplay();
+    display.setTextColor(SSD1306_WHITE);
+    display.setTextSize(2);
+    display.setCursor(0, 24);
+    display.print("Booting");
+    for (uint32_t i = 0; i < n % 4; i++) display.print('.');
+    display.setTextSize(1);
+    display.setCursor(0, 48);
+    display.print(msg);
+    display.display();
+}
+
+// ================= setup / loop =================
+void setup() {
+    Serial.begin(115200);
+    delay(500);
+    
+    pinMode(PIN_SHDN, OUTPUT);
+    digitalWrite(PIN_SHDN, LOW); // output OFF at boot
+    pinMode(6, OUTPUT);
+    digitalWrite(6, LOW); // keep STUSB4500 RESET low
+    
+    pinMode(BTN_V, INPUT_PULLUP);
+    pinMode(BTN_I, INPUT_PULLUP);
+    pinMode(BTN_OUT, INPUT_PULLUP);
+    pinMode(PIN_ALERT, INPUT_PULLUP);
+    pinMode(PIN_PGOOD, INPUT);
+    pinMode(PIN_FLT, INPUT);
+    
+    Btn init[3] = {{BTN_V, true, 0}, {BTN_I, true, 0}, {BTN_OUT, true, 0}};
+    for (int i = 0; i < 3; i++) btns[i] = init[i];
+    
+    Wire.begin(PIN_SDA, PIN_SCL);
+    Wire.setClock(100000);
+    oledOk = display.begin(SSD1306_SWITCHCAPVCC, ADDR_OLED);
+    Serial.println(oledOk ? "OLED ok" : "OLED not found");
+    
+    inaInit();
+    applyCurrentLimit(); // start at 0.6 A
+    
+    // wait for the STUSB4500 to answer (it is powered from the USB-C input, not 3V3)
+    {
+        uint32_t t0 = millis();
+        uint8_t r = 99;
+        while (millis() - t0 < 6000) {
+            r = probeAddr(ADDR_STUSB);
+            if (r == 0) break;
+            bootFrame((millis() - t0) / 200, "Waiting for STUSB");
+            delay(200);
+        }
+        Serial.printf("STUSB4500 probe result %u after %lu ms (0 = answers)\n", r, (unsigned long)(millis() - t0));
+        
+        if (r == 0) {
+            Wire.beginTransmission(ADDR_STUSB);
+            Wire.write((uint8_t)0x2F);
+            // FIX: Removed 'false' to prevent ESP32-C3 Error -1 crash
+            Wire.endTransmission(); 
+            if (Wire.requestFrom(ADDR_STUSB, (uint8_t)1) == 1)
+                Serial.printf("STUSB4500 DEVICE_ID = 0x%02X (expect 0x25)\n", Wire.read());
+        }
+    }
+    
+    stusbSetVoltage(VOLTS_MV[vIdx]); // request the selected voltage so display and contract match
+    for (int k = 0; k < 9; k++) { 
+        bootFrame(k, "Setting up Fast Charger Power Supply"); 
+        delay(300); 
+    } // let the PD contract settle
+    
+    inaRead();
+    showStatus("Ready - D3 = output", 3000);
+    draw();
+}
+
+void loop() {
+    if (pressed(btns[0])) changeVoltage();
+    if (pressed(btns[1])) changeCurrent();
+    outputButton();
+    
+    static uint32_t lastRead = 0;
+    if (millis() - lastRead > 200) {
+        lastRead = millis();
+        inaRead();
+        draw();
+    }
+    
+    // eFuse fault: drop the output flag so the display matches reality
+    if (outOn && !digitalRead(PIN_FLT)) {
+        static uint32_t lastFlt = 0;
+        if (millis() - lastFlt > 1000) {
+            lastFlt = millis();
+            Serial.println("eFuse FAULT");
+            showStatus("eFuse FAULT", 2000);
+        }
+    }
+}
